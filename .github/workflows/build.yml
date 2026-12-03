@@ -1,23 +1,11 @@
-name: build
+name: Windows MKL spring patch
 
 on:
-  push:
-    branches: [main]
-    tags: ['ccx-v*']
-  pull_request:
   workflow_dispatch:
-    inputs:
-      with_pastix:
-        description: 'Build PaStiX support'
-        type: boolean
-        default: false
-      full_verify:
-        description: 'Run the whole 610-deck acceptance suite instead of the smoke subset'
-        type: boolean
-        default: false
 
-# A deck the smoke run must get right on every platform: one static, one
-# thermal, one frequency (so ARPACK is exercised), one transient.
+permissions:
+  contents: read
+
 env:
   SMOKE_DECKS: 'beamp beamt achtel2 thermomech'
 
@@ -29,14 +17,60 @@ jobs:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Generate patch from checked-out CalculiX 2.22 source
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import difflib
+          source = Path('upstream/ccx_2.22/src/springstiff_n2f.f')
+          # Normalize line endings only in the ephemeral runner checkout.
+          original = source.read_bytes().decode('ascii').replace('\r\n', '\n')
+          source.write_bytes(original.encode('ascii'))
+          lines = original.splitlines(keepends=True)
+          fixes = {
+              '1': [
+                  '!        Current directional displacement for tangent lookup.\n',
+                  '         val=voldl(1,1)*xn(1)+voldl(2,1)*xn(2)+voldl(3,1)*xn(3)\n',
+                  '!\n',
+              ],
+              '2': [
+                  '!        Current relative displacement for tangent lookup.\n',
+                  '         val=(voldl(1,1)*xn1(1)+voldl(2,1)*xn1(2)+voldl(3,1)*xn1(3))\n',
+                  '     &      -(voldl(1,2)*xn2(1)+voldl(2,2)*xn2(2)+voldl(3,2)*xn2(3))\n',
+                  '!\n',
+              ],
+          }
+          for branch in ('2', '1'):
+              marker = f"elseif(lakonl(7:7).eq.'{branch}') then"
+              starts = [i for i,l in enumerate(lines) if l.strip().lower() == marker.lower()]
+              assert len(starts) == 1, f'Expected one SPRING{branch} branch: {starts}'
+              start = starts[0]
+              stop = next(i for i in range(start+1,len(lines)) if lines[i].strip().lower() == 'return')
+              body = lines[start:stop]
+              assert not any(l.strip().lower().startswith('val=') for l in body), 'Already patched or changed source'
+              matches = [i for i in range(start,stop) if lines[i].strip().lower() == '!     interpolating the material data']
+              assert len(matches) == 1, f'Unexpected material lookup in SPRING{branch}'
+              pos = matches[0]
+              assert any('call ident(xiso,val,niso,id)' in l.lower() for l in body), 'Missing nonlinear tangent lookup'
+              assert all(len(l.rstrip('\n')) <= 72 for l in fixes[branch]), 'Fixed form Fortran line too long'
+              lines[pos:pos] = fixes[branch]
+          patched = ''.join(lines)
+          patch = ''.join(difflib.unified_diff(original.splitlines(keepends=True), patched.splitlines(keepends=True), fromfile='a/springstiff_n2f.f', tofile='b/springstiff_n2f.f', n=3))
+          assert patch.count('\n+         val=') == 2
+          out = Path('patches/FloraLake_nonlinear_spring.patch')
+          out.parent.mkdir(exist_ok=True)
+          out.write_bytes(patch.encode('ascii'))
+          print(patch)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           update: true
-          # libgomp is its own package since gcc 16.2.0-6 (2026-10-13), an
-          # optional dependency of gcc: without it the static link of ccx.exe
-          # fails with "cannot find -lgomp" (libgomp.a lives there now).
           install: >-
             base-devel
             unzip
@@ -47,223 +81,38 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-make
             mingw-w64-x86_64-ninja
-
-      # Every dependency is pinned by checksum, so a cache hit is exactly the
-      # same bytes and cannot mask a change. This exists because a netlib
-      # outage failed a build that had nothing wrong with it.
-      - name: Cache the pinned dependency downloads
+      - name: Preflight patch application
+        run: |
+          set -e
+          repo="$PWD"
+          cd upstream/ccx_2.22/src
+          patch -p1 --forward --dry-run < "$repo/patches/FloraLake_nonlinear_spring.patch"
+      - name: Cache pinned dependency downloads
         uses: actions/cache@v4
         with:
           path: .build/deps
           key: deps-${{ runner.os }}-${{ hashFiles('build/config.sh', 'build/mkl.sh', 'build/verify.sh') }}
           restore-keys: deps-${{ runner.os }}-
-
-      # winpthreads 14.x makes every uncontended mutex a kernel wait, and a
-      # static ccx.exe locks one per Fortran I/O statement: 1.8x slower on the
-      # reference deck. Pinned to the last fast version; see build/config.sh.
       - name: Pin winpthreads
         run: sh build/toolchain-win.sh
-
       - name: Build
         env:
           CC: gcc
           FC: gfortran
-          WITH_PASTIX: ${{ inputs.with_pastix && '1' || '0' }}
-          # Chosen through the environment rather than -G: a generator name
-          # with a space in it does not survive being passed through a shell
-          # variable, which is how the first attempt failed.
+          WITH_PASTIX: '0'
+          WITH_PARDISO: '1'
           CMAKE_GENERATOR: Ninja
         run: sh build/build.sh
-
-      - name: Verify
+      - name: Verify standard smoke decks
         env:
-          # Written as "not full && subset || empty", NOT "full && empty ||
-          # subset". The second reads better and is silently broken: the true
-          # branch evaluates to the empty string, which is falsy, so `||` falls
-          # through and the subset wins even when the whole suite was asked
-          # for. A full-verification run reported success over four decks.
-          VERIFY_ONLY: ${{ !inputs.full_verify && env.SMOKE_DECKS || '' }}
+          VERIFY_ONLY: ${{ env.SMOKE_DECKS }}
         run: sh build/verify.sh
-
-      - name: Publish the result set for the cross-platform comparison
-        # always(): a failing verdict must not suppress the measurement. A red
-        # platform is when comparing platforms is most informative.
-        if: ${{ always() && inputs.full_verify }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: results-win-x64
-          path: .build/verify/ours/*.dat
-          retention-days: 5
-
+      - name: Record patch provenance
+        run: |
+          cp patches/FloraLake_nonlinear_spring.patch .build/out/
+          printf '\nCUSTOM BUILD: modified SPRING1 and SPRING2 tangent stiffness.\nSee FloraLake_nonlinear_spring.patch and the source repository for this workflow.\n' >> .build/out/BUILDINFO.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ccx-win-x64
+          name: ccx-win-x64-springpatch
           path: .build/out/
-
-  linux-x64:
-    # Pinned rather than latest: the glibc the binary is built against is the
-    # oldest one it will run on, and compute nodes are not all current.
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc gfortran cmake make unzip perl
-
-      # Every dependency is pinned by checksum, so a cache hit is exactly the
-      # same bytes and cannot mask a change. This exists because a netlib
-      # outage failed a build that had nothing wrong with it.
-      - name: Cache the pinned dependency downloads
-        uses: actions/cache@v4
-        with:
-          path: .build/deps
-          key: deps-${{ runner.os }}-${{ hashFiles('build/config.sh', 'build/mkl.sh', 'build/verify.sh') }}
-          restore-keys: deps-${{ runner.os }}-
-
-      - name: Build
-        env:
-          CC: gcc
-          FC: gfortran
-          WITH_PASTIX: ${{ inputs.with_pastix && '1' || '0' }}
-        run: sh build/build.sh
-
-      - name: Verify
-        env:
-          # Written as "not full && subset || empty", NOT "full && empty ||
-          # subset". The second reads better and is silently broken: the true
-          # branch evaluates to the empty string, which is falsy, so `||` falls
-          # through and the subset wins even when the whole suite was asked
-          # for. A full-verification run reported success over four decks.
-          VERIFY_ONLY: ${{ !inputs.full_verify && env.SMOKE_DECKS || '' }}
-        run: sh build/verify.sh
-
-      - name: Publish the result set for the cross-platform comparison
-        # always(): a failing verdict must not suppress the measurement. A red
-        # platform is when comparing platforms is most informative.
-        if: ${{ always() && inputs.full_verify }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: results-linux-x64
-          path: .build/verify/ours/*.dat
-          retention-days: 5
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ccx-linux-x64
-          path: .build/out/
-
-  macos-arm64:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install toolchain
-        run: brew install gcc cmake
-
-      # Apple's clang has no -fopenmp, and CalculiX wants it for both the C and
-      # the Fortran halves. Use the Homebrew GCC for both, which is also what
-      # the other two platforms use. The version is discovered rather than
-      # pinned: the formula's major version moves, the binary names move with
-      # it, and a hard-coded gcc-14 would break silently on a Tuesday.
-      - name: Select the compilers
-        run: |
-          gcc_bin=$(ls "$(brew --prefix)"/bin/gcc-[0-9]* | sort -V | tail -1)
-          fc_bin=$(ls "$(brew --prefix)"/bin/gfortran-[0-9]* | sort -V | tail -1)
-          echo "CC=$gcc_bin" >> "$GITHUB_ENV"
-          echo "FC=$fc_bin" >> "$GITHUB_ENV"
-          echo "using $gcc_bin and $fc_bin"
-
-      # Every dependency is pinned by checksum, so a cache hit is exactly the
-      # same bytes and cannot mask a change. This exists because a netlib
-      # outage failed a build that had nothing wrong with it.
-      - name: Cache the pinned dependency downloads
-        uses: actions/cache@v4
-        with:
-          path: .build/deps
-          key: deps-${{ runner.os }}-${{ hashFiles('build/config.sh', 'build/mkl.sh', 'build/verify.sh') }}
-          restore-keys: deps-${{ runner.os }}-
-
-      - name: Build
-        env:
-          WITH_PARDISO: '0'
-          WITH_PASTIX: ${{ inputs.with_pastix && '1' || '0' }}
-        run: sh build/build.sh
-
-      - name: Verify
-        env:
-          # Written as "not full && subset || empty", NOT "full && empty ||
-          # subset". The second reads better and is silently broken: the true
-          # branch evaluates to the empty string, which is falsy, so `||` falls
-          # through and the subset wins even when the whole suite was asked
-          # for. A full-verification run reported success over four decks.
-          VERIFY_ONLY: ${{ !inputs.full_verify && env.SMOKE_DECKS || '' }}
-        run: sh build/verify.sh
-
-      - name: Publish the result set for the cross-platform comparison
-        # always(): a failing verdict must not suppress the measurement. A red
-        # platform is when comparing platforms is most informative.
-        if: ${{ always() && inputs.full_verify }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: results-macos-arm64
-          path: .build/verify/ours/*.dat
-          retention-days: 5
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ccx-macos-arm64
-          path: .build/out/
-
-  cross-platform:
-    # Only run over the whole suite: four decks would say nothing about
-    # agreement, and this job exists to produce a number, not a green tick.
-    #
-    # Windows is the reference because it is the only platform anchored twice —
-    # against upstream's published results AND against the binary PrePoMax
-    # ships. Anchoring the others to it puts them one link from both.
-    if: ${{ always() && inputs.full_verify }}
-    needs: [win-x64, linux-x64, macos-arm64]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: results-*
-          path: results
-
-      - name: Compare each platform against win-x64
-        run: |
-          sh build/cross-platform.sh results/results-win-x64 results/results-linux-x64 linux-x64
-          sh build/cross-platform.sh results/results-win-x64 results/results-macos-arm64 macos-arm64
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/ccx-v')
-    needs: [win-x64, linux-x64, macos-arm64]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Package
-        run: |
-          cd artifacts
-          for d in ccx-*/; do
-            name=${d%/}
-            (cd "$name" && zip -qr "../$name.zip" .)
-            sha256sum "$name.zip" >> SHA256SUMS
-          done
-          cat SHA256SUMS
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/*.zip
-            artifacts/SHA256SUMS
-          body_path: PROVENANCE.md
+          include-hidden-files: true
