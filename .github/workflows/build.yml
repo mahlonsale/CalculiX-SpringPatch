@@ -1,4 +1,4 @@
-name: Windows MKL spring patch
+name: Windows MKL spring and contact patch
 
 on:
   workflow_dispatch:
@@ -67,6 +67,45 @@ jobs:
           print(patch)
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Append face-to-face tabular contact correction (PR 205)
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import difflib
+          import re
+          root = Path('upstream/ccx_2.22/src')
+          material = (root / 'materialdata_sp.f').read_text(encoding='ascii').lower()
+          assert re.search(r'plconloc\s*\(\s*801\s*\)', material), 'Unexpected curve-length layout; refusing to patch'
+          assert re.search(r'plconloc\s*\(\s*802\s*\)', material), 'Unexpected curve buffer layout; refusing to patch'
+          replacements = {
+              'plconloc(82)': 'plconloc(802)',
+              'plconloc(81)': 'plconloc(801)',
+              'xiso(20)': 'xiso(200)',
+              'yiso(20)': 'yiso(200)',
+          }
+          diffs = []
+          for name in ('springforc_f2f.f', 'springstiff_f2f.f'):
+              source = root / name
+              original = source.read_bytes().decode('ascii').replace('\r\n', '\n')
+              modified = original
+              for old, new in replacements.items():
+                  assert modified.count(old) == 1, f'{name}: expected exactly one {old}; refusing to patch'
+                  modified = modified.replace(old, new, 1)
+              for old_line, new_line in zip(original.splitlines(), modified.splitlines()):
+                  if old_line != new_line:
+                      assert len(new_line.rstrip()) <= 72, f'{name}: fixed-form line too long'
+              source.write_bytes(original.encode('ascii'))
+              diffs.append(''.join(difflib.unified_diff(
+                  original.splitlines(keepends=True), modified.splitlines(keepends=True),
+                  fromfile='a/' + name, tofile='b/' + name, n=3)))
+          out = Path('patches/FloraLake_nonlinear_spring.patch')
+          assert out.is_file(), 'Original nonlinear spring patch missing'
+          with out.open('ab') as f:
+              f.write(''.join(diffs).encode('ascii'))
+          print(''.join(diffs))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -110,9 +149,9 @@ jobs:
       - name: Record patch provenance
         run: |
           cp patches/FloraLake_nonlinear_spring.patch .build/out/
-          printf '\nCUSTOM BUILD: modified SPRING1 and SPRING2 tangent stiffness.\nSee FloraLake_nonlinear_spring.patch and the source repository for this workflow.\n' >> .build/out/BUILDINFO.txt
+          printf '\nCUSTOM BUILD: modified SPRING1 and SPRING2 tangent stiffness and face-to-face tabular contact (PR 205).\nSee FloraLake_nonlinear_spring.patch and the source repository for this workflow.\n' >> .build/out/BUILDINFO.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ccx-win-x64-springpatch
+          name: ccx-win-x64-spring-contactpatch
           path: .build/out/
           include-hidden-files: true
