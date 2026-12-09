@@ -1,0 +1,171 @@
+--- a/surfacebehaviors.f
++++ b/surfacebehaviors.f
+@@ -34,6 +34,7 @@
+       implicit none
+ !
+       character*1 inpc(*),pressureoverclosure
++      logical floracrush
+       character*132 textpart(16)
+ !
+       integer nelcon(2,*),imat,ntmat_,istep,istat,ipoinpc(0:*),
+@@ -61,9 +62,15 @@
+          return
+       endif
+       pressureoverclosure=' '
++      floracrush=.false.
+ !
+       do i=2,n
+-         if(textpart(i)(1:27).eq.'PRESSURE-OVERCLOSURE=LINEAR') then
++         if(textpart(i).eq.'PRESSURE-OVERCLOSURE=FLORALAKECRUSH')
++     &      then
++            pressureoverclosure='L'
++            floracrush=.true.
++         elseif(textpart(i)(1:27).eq.'PRESSURE-OVERCLOSURE=LINEAR')
++     &      then
+             pressureoverclosure='L'
+          elseif(textpart(i)(1:32).eq.'PRESSURE-OVERCLOSURE=EXPONENTIAL') 
+      &      then
+@@ -161,6 +168,11 @@
+          call getnewline(inpc,textpart,istat,n,key,iline,ipol,inl,
+      &        ipoinp,inp,ipoinpc)
+          if((istat.lt.0).or.(key.eq.1)) then
++            if(floracrush) then
++               write(*,*) '*ERROR: FLORALAKECRUSH requires K'
++               ier=1
++               return
++            endif
+ c            write(*,*) '*ERROR reading *SURFACE BEHAVIOR: data'
+ c            write(*,*) '       line is lacking for linear'
+ c            write(*,*) '       behavior'
+@@ -198,6 +210,7 @@
+ !     
+          if(pressureoverclosure.eq.'L') then
+             elcon(3,1,imat)=2.5d0
++            if(floracrush) elcon(3,1,imat)=2.25d0
+          else
+             nstate_=max(nstate_,9)
+             elcon(3,1,imat)=4.5d0
+@@ -216,6 +229,11 @@
+          endif
+ !     
+          if(elcon(2,1,imat).le.0.d0) then
++            if(floracrush) then
++               write(*,*) '*ERROR: FLORALAKECRUSH requires K > 0'
++               ier=1
++               return
++            endif
+             write(*,*) '*WARNING reading *SURFACE BEHAVIOR: K must'
+             write(*,*) '         be strictly positive'
+             write(*,*) 
+--- a/contactpairs.f
++++ b/contactpairs.f
+@@ -189,6 +189,11 @@
+       endif
+ !
+       if(ncmat_.ge.3) then
++         if((elcon(3,1,i).eq.2.25d0).and.(mortar.ne.1)) then
++            write(*,*) '*ERROR: FLORALAKECRUSH requires face-to-face'
++            ier=1
++            return
++         endif
+          if(int(elcon(3,1,i)).eq.2) then
+             if(mortar.eq.0) then
+                if(elcon(1,1,i).lt.1.d-30) then
+--- a/springforc_f2f.f
++++ b/springforc_f2f.f
+@@ -189,6 +189,12 @@
+ !        linear overclosure/tied overclosure
+ !     
+          stiff(1)=-springarea(1)*elcon(2,1,imat)*clear/kscale
++         if((elcon(3,1,imat).eq.2.25d0).and.
++     &      (clear.lt.-.0019d0)) then
++            call floracrushing(-clear,elcon(2,1,imat),kscale,
++     &                         pres,xk,val)
++            stiff(1)=springarea(1)*pres
++         endif
+ !
+ !     spring scaling for explicit dynamics
+ !     
+@@ -198,6 +204,13 @@
+ !         
+          if(nener.eq.1) then
+             senergy=-stiff(1)*clear/2.d0
++            if((elcon(3,1,imat).eq.2.25d0).and.
++     &      (clear.lt.-.0019d0)) then
++               senergy=springarea(1)*val
++               if((mscalmethod.eq.2).or.(mscalmethod.eq.3)) then
++                  senergy=senergy*smscale(nelem)
++               endif
++            endif
+          endif
+       elseif(int(elcon(3,1,imat)).eq.3) then
+ !     
+@@ -461,3 +474,52 @@
+       return
+       end
+ 
++
++!
++!     Flora Lake reversible bearing sensitivity envelope.
++!     Nominal MPa/mm curve at K=1000 N/mm**3.  Round each interior
++!     corner over +/-5% of the shorter adjacent interval.  The
++!     quadratic hinge gives a continuous positive tangent; integrate
++!     it analytically for the contact energy.  Continue the final
++!     densification slope above the last tabulated point.
++!     Scale the entire law by K/1000/kscale just like linear contact.
++!     This is not irreversible material damage or a calibrated law.
++!
++      subroutine floracrushing(d,kn,kscale,p,dp,w)
++      implicit none
++      integer kscale,i
++      real*8 d,kn,p,dp,w,x(11),y(11),m0,m1,delta,r,z,h,g,f,s
++      data x/0.d0,.002d0,.01d0,.035d0,.085d0,.135d0,
++     &       .185d0,.225d0,.315d0,.455d0,1.355d0/
++      data y/0.d0,2.d0,3.d0,4.d0,5.d0,6.d0,8.d0,12.d0,
++     &       30.d0,100.d0,1000.d0/
++      f=kn/(1000.d0*kscale)
++      p=1000.d0*d
++      dp=1000.d0
++      w=500.d0*d*d
++      do i=2,10
++         m0=(y(i)-y(i-1))/(x(i)-x(i-1))
++         m1=(y(i+1)-y(i))/(x(i+1)-x(i))
++         delta=m1-m0
++         r=.05d0*min(x(i)-x(i-1),x(i+1)-x(i))
++         z=d-x(i)
++         if(z.le.-r) then
++            cycle
++         elseif(z.lt.r) then
++            h=(z+r)**2/(4.d0*r)
++            s=(z+r)/(2.d0*r)
++            g=(z+r)**3/(12.d0*r)
++         else
++            h=z
++            s=1.d0
++            g=z*z/2.d0+r*r/6.d0
++         endif
++         p=p+delta*h
++         dp=dp+delta*s
++         w=w+delta*g
++      enddo
++      p=p*f
++      dp=dp*f
++      w=w*f
++      return
++      end
+--- a/springstiff_f2f.f
++++ b/springstiff_f2f.f
+@@ -179,6 +179,13 @@
+ c     &       kscale
+          stiff(2)=-springarea(1)*elcon(2,1,imat)/kscale
+          stiff(1)=stiff(2)*clear
++         if((elcon(3,1,imat).eq.2.25d0).and.
++     &      (clear.lt.-.0019d0)) then
++            call floracrushing(-clear,elcon(2,1,imat),kscale,
++     &                         pres,dpresdoverlap,val)
++            stiff(1)=springarea(1)*pres
++            stiff(2)=-springarea(1)*dpresdoverlap
++         endif
+       elseif(int(elcon(3,1,imat)).eq.3) then
+ !     
+ !        tabular overclosure
