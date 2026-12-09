@@ -1,4 +1,4 @@
-name: Windows MKL spring and contact patch
+name: Windows MKL integrated overlap crushing patch
 
 on:
   workflow_dispatch:
@@ -20,92 +20,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Generate patch from checked-out CalculiX 2.22 source
-        shell: pwsh
-        run: |
-          @'
-          from pathlib import Path
-          import difflib
-          source = Path('upstream/ccx_2.22/src/springstiff_n2f.f')
-          # Normalize line endings only in the ephemeral runner checkout.
-          original = source.read_bytes().decode('ascii').replace('\r\n', '\n')
-          source.write_bytes(original.encode('ascii'))
-          lines = original.splitlines(keepends=True)
-          fixes = {
-              '1': [
-                  '!        Current directional displacement for tangent lookup.\n',
-                  '         val=voldl(1,1)*xn(1)+voldl(2,1)*xn(2)+voldl(3,1)*xn(3)\n',
-                  '!\n',
-              ],
-              '2': [
-                  '!        Current relative displacement for tangent lookup.\n',
-                  '         val=(voldl(1,1)*xn1(1)+voldl(2,1)*xn1(2)+voldl(3,1)*xn1(3))\n',
-                  '     &      -(voldl(1,2)*xn2(1)+voldl(2,2)*xn2(2)+voldl(3,2)*xn2(3))\n',
-                  '!\n',
-              ],
-          }
-          for branch in ('2', '1'):
-              marker = f"elseif(lakonl(7:7).eq.'{branch}') then"
-              starts = [i for i,l in enumerate(lines) if l.strip().lower() == marker.lower()]
-              assert len(starts) == 1, f'Expected one SPRING{branch} branch: {starts}'
-              start = starts[0]
-              stop = next(i for i in range(start+1,len(lines)) if lines[i].strip().lower() == 'return')
-              body = lines[start:stop]
-              assert not any(l.strip().lower().startswith('val=') for l in body), 'Already patched or changed source'
-              matches = [i for i in range(start,stop) if lines[i].strip().lower() == '!     interpolating the material data']
-              assert len(matches) == 1, f'Unexpected material lookup in SPRING{branch}'
-              pos = matches[0]
-              assert any('call ident(xiso,val,niso,id)' in l.lower() for l in body), 'Missing nonlinear tangent lookup'
-              assert all(len(l.rstrip('\n')) <= 72 for l in fixes[branch]), 'Fixed form Fortran line too long'
-              lines[pos:pos] = fixes[branch]
-          patched = ''.join(lines)
-          patch = ''.join(difflib.unified_diff(original.splitlines(keepends=True), patched.splitlines(keepends=True), fromfile='a/springstiff_n2f.f', tofile='b/springstiff_n2f.f', n=3))
-          assert patch.count('\n+         val=') == 2
-          out = Path('patches/FloraLake_nonlinear_spring.patch')
-          out.parent.mkdir(exist_ok=True)
-          out.write_bytes(patch.encode('ascii'))
-          print(patch)
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Append face-to-face tabular contact correction (PR 205)
-        shell: pwsh
-        run: |
-          @'
-          from pathlib import Path
-          import difflib
-          import re
-          root = Path('upstream/ccx_2.22/src')
-          material = (root / 'materialdata_sp.f').read_text(encoding='ascii').lower()
-          assert re.search(r'plconloc\s*\(\s*801\s*\)', material), 'Unexpected curve-length layout; refusing to patch'
-          assert re.search(r'plconloc\s*\(\s*802\s*\)', material), 'Unexpected curve buffer layout; refusing to patch'
-          replacements = {
-              'plconloc(82)': 'plconloc(802)',
-              'plconloc(81)': 'plconloc(801)',
-              'xiso(20)': 'xiso(200)',
-              'yiso(20)': 'yiso(200)',
-          }
-          diffs = []
-          for name in ('springforc_f2f.f', 'springstiff_f2f.f'):
-              source = root / name
-              original = source.read_bytes().decode('ascii').replace('\r\n', '\n')
-              modified = original
-              for old, new in replacements.items():
-                  assert modified.count(old) == 1, f'{name}: expected exactly one {old}; refusing to patch'
-                  modified = modified.replace(old, new, 1)
-              for old_line, new_line in zip(original.splitlines(), modified.splitlines()):
-                  if old_line != new_line:
-                      assert len(new_line.rstrip()) <= 72, f'{name}: fixed-form line too long'
-              source.write_bytes(original.encode('ascii'))
-              diffs.append(''.join(difflib.unified_diff(
-                  original.splitlines(keepends=True), modified.splitlines(keepends=True),
-                  fromfile='a/' + name, tofile='b/' + name, n=3)))
-          out = Path('patches/FloraLake_nonlinear_spring.patch')
-          assert out.is_file(), 'Original nonlinear spring patch missing'
-          with out.open('ab') as f:
-              f.write(''.join(diffs).encode('ascii'))
-          print(''.join(diffs))
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -124,8 +38,18 @@ jobs:
         run: |
           set -e
           repo="$PWD"
-          cd upstream/ccx_2.22/src
-          patch -p1 --forward --dry-run < "$repo/patches/FloraLake_nonlinear_spring.patch"
+          tmp=$(mktemp -d)
+          cp -R upstream/ccx_2.22/src/. "$tmp/"
+          cd "$tmp"
+          for p in "$repo"/patches/*.patch; do
+            patch -p1 --forward --dry-run < "$p"
+            patch -p1 --forward < "$p"
+          done
+          awk '/^      subroutine floracrushing\(/ { found=1 } found { print }' springforc_f2f.f > "$tmp/floracrushing.f"
+          gfortran -O2 -o "$tmp/verify_law.exe" "$tmp/floracrushing.f" "$repo/tests/overlap_crushing/verify_law.f90"
+          "$tmp/verify_law.exe"
+          cd "$repo"
+          rm -rf "$tmp"
       - name: Cache pinned dependency downloads
         uses: actions/cache@v4
         with:
@@ -146,12 +70,35 @@ jobs:
         env:
           VERIFY_ONLY: ${{ env.SMOKE_DECKS }}
         run: sh build/verify.sh
+      - name: Verify integrated contact and adhesive mechanics
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem .build/out -Filter 'ccx*.exe' -File)
+          if (@($exe).Count -ne 1) { throw 'Expected one ccx executable' }
+          $env:PATH = "$($exe.DirectoryName);$env:PATH"
+          $env:MKL_THREADING_LAYER = 'INTEL'
+          $env:OMP_NUM_THREADS = '2'
+          $env:MKL_NUM_THREADS = '2'
+          $env:CCX_NPROC_EQUATION_SOLVER = '2'
+          $env:CCX_NPROC_STIFFNESS = '2'
+          $env:CCX_NPROC_RESULTS = '2'
+          foreach ($script in @('Verify_Bearing.py','Verify_SeatCrush.py','Verify_Glue.py')) {
+            python "tests/overlap_crushing/$script" $exe.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Upload smoke logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: overlap-crush-smoke-failure-logs
+          path: tests/overlap_crushing/**/*
+          if-no-files-found: ignore
       - name: Record patch provenance
         run: |
-          cp patches/FloraLake_nonlinear_spring.patch .build/out/
-          printf '\nCUSTOM BUILD: modified SPRING1 and SPRING2 tangent stiffness and face-to-face tabular contact (PR 205).\nSee FloraLake_nonlinear_spring.patch and the source repository for this workflow.\n' >> .build/out/BUILDINFO.txt
+          cp patches/FloraLake_*.patch .build/out/
+          printf '\nCUSTOM BUILD: modified SPRING1 and SPRING2 tangent stiffness and face-to-face tabular contact (PR 205).\nIntegrated opt-in FLORALAKECRUSH face-to-face law. See the patch files and the source repository for this workflow.\n' >> .build/out/BUILDINFO.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ccx-win-x64-spring-contactpatch
+          name: ccx-win-x64-overlap-crushpatch
           path: .build/out/
           include-hidden-files: true

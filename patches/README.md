@@ -1,18 +1,5 @@
-# Patches
-
-Empty, and that is the point: the CalculiX we distribute is upstream's,
-unmodified.
-
-If that ever stops being true, every change lands here as a `*.patch` file
-applied by `build/ccx.sh` against a copy of `upstream/`, never by editing the
-imported tree. Two reasons:
-
-- `git log -- upstream/` must keep showing exactly what upstream shipped and
-  nothing else, so the tree stays citable as the corresponding source.
-- A GPL distributor has to be able to say precisely what it changed. A
-  directory of patches answers that; a modified tree does not.
-
-Fixes to third-party dependencies (SPOOLES has one, a source file its own
-makefile lists but never shipped) are applied by the dependency's build script
-with a guard that fails the build if upstream's layout moves — see
-`expect_in_file` in `build/lib.sh`.
+# Flora Lake patches
+The upstream tree remains pristine. `build/ccx.sh` applies these patches in lexical order to its build copy.
+- `FloraLake_nonlinear_spring.patch`: exact patch recovered from successful Dec 6 Windows artifact (SPRING1/2 tangent fixes and PR205 face-to-face tabular buffer correction).
+- `FloraLake_overlap_crushing.patch`: opt-in `PRESSURE-OVERCLOSURE=FLORALAKECRUSH` with the same one-line input parameters as LINEAR. Internally uses linear type code with marker 2.25 (INT=2); face-to-face penalty contact only. Intended for static N-mm models with K=1000 N/mm3. Baseline arithmetic is unchanged unless marked and overlap exceeds 0.0019 mm. Positive-tangent reversible envelope and energy computed consistently; all scale with K/1000 and kscale. Existing initial penetration logic and friction retained. No independent permanent crushing state, no calibration, no convergence guarantee. Beyond 1.355 mm extends final positive slope, not a physical material prediction. Not validated for dynamics, restart changes, other units or other applications.
+The corner radius is 5% of the smaller adjacent interval, quadratic rounding in pressure. Original curve is an assumed sensitivity case. Ordinary LINEAR, TABULAR and other materials unchanged. CI preflights both patches, tests the standalone envelope, runs standard smoke decks and additional prescribed/free bearing and adhesive tests. Full panel regression is separate.
