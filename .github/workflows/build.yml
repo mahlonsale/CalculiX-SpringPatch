@@ -18,6 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: flora_r7_python
         with:
           python-version: '3.12'
       - uses: msys2/setup-msys2@v2
@@ -34,6 +35,39 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-make
             mingw-w64-x86_64-ninja
+      - name: Prepare R7 patch on top of existing patches
+        env:
+          FLORA_PYTHON: ${{ steps.flora_r7_python.outputs.python-path }}
+        run: |
+          set -e
+          repo="$PWD"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          cp -R upstream/ccx_2.22/src/. "$tmp/"
+          cd "$tmp"
+          for p in "$repo"/patches/*.patch; do
+            [ -e "$p" ] || continue
+            patch -p1 --forward < "$p"
+          done
+          py=$(cygpath -u "$FLORA_PYTHON")
+          "$py" "$(cygpath -w "$repo/r7_optimizer/Apply_All.py")" "$(cygpath -w "$tmp")"
+          out="$repo/patches/zz_FloraLake_R7.patch"
+          : > "$out"
+          for f in checkconvergence.c pardiso.c treatmasterface.f; do
+            bak="$f.before_FLORA_R7"
+            if [ -f "$bak" ]; then
+              if diff -u --label "a/$f" --label "b/$f" "$bak" "$f" >> "$out"; then
+                :
+              else
+                rc=$?
+                [ "$rc" -eq 1 ] || exit "$rc"
+              fi
+            fi
+          done
+          test -s "$out"
+          grep -q FLORA_R7_SYMBOLIC_CACHE "$out"
+          grep -q FLORA_R7_OVERLAP_FAN "$out"
+          cd "$repo"
       - name: Preflight patch application
         run: |
           set -e
@@ -96,9 +130,10 @@ jobs:
       - name: Record patch provenance
         run: |
           cp patches/FloraLake_*.patch .build/out/
+          cp patches/zz_FloraLake_R7.patch .build/out/
           printf '\nCUSTOM BUILD: modified SPRING1 and SPRING2 tangent stiffness and face-to-face tabular contact (PR 205).\nIntegrated opt-in FLORALAKECRUSH face-to-face law. See the patch files and the source repository for this workflow.\n' >> .build/out/BUILDINFO.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ccx-win-x64-overlap-crushpatch
+          name: ccx-win-x64-flora-r7
           path: .build/out/
           include-hidden-files: true
