@@ -52,6 +52,7 @@ jobs:
           py=$(cygpath -u "$FLORA_PYTHON")
           "$py" "$(cygpath -w "$repo/r10_optimizer/Apply_All.py")" "$(cygpath -w "$tmp")"
           "$py" "$(cygpath -w "$repo/r10_optimizer/Apply_Progressive.py")" "$(cygpath -w "$tmp")"
+          "$py" "$(cygpath -w "$repo/r10_optimizer/Apply_Predictor.py")" "$(cygpath -w "$tmp")"
           out="$repo/patches/zz_FloraLake_R10.patch"
           : > "$out"
           for f in checkconvergence.c pardiso.c treatmasterface.f springforc_f2f.f springstiff_f2f.f gencontelem_f2f.f printoutcontact.f umat_user.f; do
@@ -65,6 +66,14 @@ jobs:
               fi
             fi
           done
+          if diff -u --label a/nonlingeo.c --label b/nonlingeo.c nonlingeo.c.before_FLORA_R10P nonlingeo.c >> "$out"; then
+            echo 'ERROR: predictor source did not change'; exit 1
+          else
+            rc=$?
+            [ "$rc" -eq 1 ] || exit "$rc"
+          fi
+          grep -q FLORA_R10P_PREDICTOR "$out"
+          grep -q FLORA_R11_TANGENT "$out"
           test -s "$out"
           grep -q FLORA_R7_SYMBOLIC_CACHE "$out"
           grep -q FLORA_R7_OVERLAP_FAN "$out"
@@ -108,6 +117,19 @@ jobs:
         env:
           VERIFY_ONLY: ${{ env.SMOKE_DECKS }}
         run: sh build/verify.sh
+      - name: Verify adaptive predictor modes
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem .build/out -Filter 'ccx*.exe' -File)
+          if (@($exe).Count -ne 1) { throw 'Expected one ccx executable' }
+          $env:PATH = "$($exe.DirectoryName);$env:PATH"
+          $env:MKL_THREADING_LAYER = 'INTEL'
+          Push-Location tests/overlap_crushing
+          python ../../r10_optimizer/Verify_Predictor.py $exe.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../../r10_optimizer/Verify_R11_Tangent.py $exe.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
       - name: Verify integrated contact and adhesive mechanics
         shell: pwsh
         run: |
@@ -138,6 +160,6 @@ jobs:
           printf '\nCUSTOM BUILD: modified SPRING1 and SPRING2 tangent stiffness and face-to-face tabular contact (PR 205).\nIntegrated opt-in FLORALAKECRUSH face-to-face law. See the patch files and the source repository for this workflow.\n' >> .build/out/BUILDINFO.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ccx-win-x64-flora-r10
+          name: ccx-win-x64-flora-r11
           path: .build/out/
           include-hidden-files: true

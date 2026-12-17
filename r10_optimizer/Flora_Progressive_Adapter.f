@@ -5,7 +5,9 @@
       implicit none
       character*80 amat
       integer iel,iint,kode,icmd,ielas,mi(*),nstate_,iorien
-      integer i,j,k
+      integer i,j,k,flpd_retry_mode
+      common /flpd_retry_control/ flpd_retry_mode
+      save /flpd_retry_control/
       real*8 elconloc(*),emec(6),beta(6),stre(6),stiff(21)
       real*8 pgauss(3),orab(7,*),q(3,3),t(6,6),e(6),loc(6)
       real*8 sig(6),tan(6,6),glob(6,6),old(15),new(15)
@@ -33,6 +35,8 @@
       e(4:6)=2.d0*e(4:6)
       loc=matmul(t,e)
       old=xstateini(1:15,iint,iel)
+!     Select only the Jacobian, never change committed history.
+      if(nint(p(24)).eq.1.and.flpd_retry_mode.eq.2) p(24)=2.d0
       call flpd_core(p,loc,old,new,sig,tan,ielas)
       xstate(1:15,iint,iel)=new
       stre=matmul(transpose(t),sig)-beta
@@ -46,4 +50,23 @@
           enddo
         enddo
       endif
+      end
+
+! FLORA_R11_TANGENT: called by serial C increment driver before assembly.
+      subroutine flpd_set_retry_mode(mode) bind(C,
+     & name="flpd_set_retry_mode")
+      use iso_c_binding, only: c_int
+      implicit none
+      integer(c_int),value :: mode
+      integer flpd_retry_mode
+      common /flpd_retry_control/ flpd_retry_mode
+      save /flpd_retry_control/
+      flpd_retry_mode=mode
+      end
+
+      block data flpd_retry_initial
+      implicit none
+      integer flpd_retry_mode
+      common /flpd_retry_control/ flpd_retry_mode
+      data flpd_retry_mode /0/
       end
